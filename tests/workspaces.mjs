@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import worker from '../src/server.mjs';
+globalThis.ASSETS={};
+const conn=new DatabaseSync(':memory:');
+function prepare(query,args=[]){const stmt=conn.prepare(query);return {bind:(...v)=>prepare(query,v),run:async()=>({meta:stmt.run(...args)}),all:async()=>({results:stmt.all(...args)}),first:async()=>stmt.get(...args)}}
+const env={DB:{prepare,batch:async statements=>{conn.exec('BEGIN');try{for(const s of statements)await s.run();conn.exec('COMMIT')}catch(e){conn.exec('ROLLBACK');throw e}}}};
+async function call(user,path,wid='',body,method=body?'POST':'GET'){const origin='https://test.example';const headers={Origin:origin,'X-Workspace':wid};if(user)Object.assign(headers,{'oai-authenticated-user-id':user,'oai-authenticated-user-email':user+'@example.org'});return worker.fetch(new Request(origin+'/api/'+path,{method,headers,body:body&&JSON.stringify(body)}),env)}
+const a=(await (await call('owner','create','',{name:'Owner',company:'Acme',sample:true})).json()).id;
+const b=(await (await call('other','create','',{name:'Other',company:'Other'})).json()).id;
+assert.equal((await call(null,'state',a)).status,401);
+assert.equal((await call('owner','state',b)).status,403);
+for(const [user,name,role] of [['tech','Maya Reed','Technician'],['office','Office','Dispatcher']]){
+ assert.equal((await call('owner','crew',a,{name,email:user+'@example.org',role})).status,200);
+ assert.equal((await call('other','join',a,{})).status,403);
+ assert.equal((await call(user,'join',a,{})).status,200)
+}
+const state=async u=>(await call(u,'state',a)).json();
+assert((await state('tech')).data.jobs.every(j=>j.tech==='Maya Reed'));
+assert.equal((await call('tech','state',a,{rev:0,data:{}},'PUT')).status,403);
+assert.equal((await call('office','crew',a,{remove:'tech@example.org'})).status,403);
+assert.equal((await call('tech','visit',a,{action:'start',id:'j1',rev:0})).status,403);
+assert.equal((await call('tech','visit',a,{action:'start',id:'j0',rev:0})).status,200);
+assert.equal((await call('tech','visit',a,{action:'complete',id:'j0',rev:1,fields:{count:'3',pest:'Ants',zone:'West gate',note:'Inspection complete',callback:'Recheck west gate',due:'2026-12-03'}})).status,200);
+assert.equal((await state('office')).data.tasks[0].from,'Maya Reed');
+assert.equal((await state('office')).data.tasks[0].note,'Recheck west gate');
+assert.equal((await call('office','state',a,{rev:0,data:(await state('office')).data},'PUT')).status,409);
+assert.equal((await call('owner','crew',a,{remove:'tech@example.org'})).status,200);
+assert.equal((await call('tech','state',a)).status,403);
+console.log('Passed company isolation, invitation matching, restricted routes, handoff, concurrency and revocation.');
+// Office and verified customer exercise the same workspace via distinct identities.
+const get=async()=>(await call('office','state',a)).json();
+const write=async(d,rev)=>(await call('owner','state',a,{data:d,rev},'PUT')).status;
+let v=await get(),p=v.data.properties[0];p.email='customer@example.org';
+v.data.jobs.push({id:'fixtureA',pid:p.id,tech:'Tess',state:'Scheduled',day:'2027-01-05',time:'10:00',duration:30});
+assert.equal(await write(v.data,v.rev),200);
+v=await get();v.data.jobs.push({id:'badGap',pid:p.id,tech:'Tess',state:'Scheduled',day:'2027-01-05',time:'09:30',duration:45});
+assert.equal(await write(v.data,v.rev),409);
+assert.equal((await call('office','thread',a,{pid:p.id,text:'Confirm your appointment'})).status,200);
+assert.equal((await call('other','customer/message',a,{pid:p.id,text:'cannot post'})).status,403);
+assert.equal((await call('customer','customer/message',a,{pid:p.id,text:'Gate open at 10'})).status,200);
+assert.equal((await call('customer','customer/confirm',a,{pid:p.id,job:'fixtureA'})).status,200);
+v=await get();assert(v.data.properties[0].messages.some(x=>x.text==='Gate open at 10'));assert(v.data.jobs.find(x=>x.id==='fixtureA').confirmed);
+const pngLikeTest='data:image/jpeg;base64,/9j/2Q==';
+v.data.jobs[0].photos=[{src:pngLikeTest,zone:'West gate'}];
+v.data.invoices.push({id:'demo-invoice',pid:p.id,cents:15900,status:'Open'});
+assert.equal(await write(v.data,v.rev),200);v=await get();assert.equal(v.data.jobs[0].photos[0].src,pngLikeTest);
+const backup=structuredClone(v.data);v.data.properties[0].name='Changed';assert.equal(await write(v.data,v.rev),200);v=await get();assert.equal(await write(backup,v.rev),200);assert.deepEqual((await get()).data,backup);
+assert.equal((await call('customer','customer/pay',a,{pid:p.id,invoice:'demo-invoice'})).status,503);
+env.STRIPE_TEST_SECRET='sk_test_fixture';env.STRIPE_WORKSPACE_ID=a;
+const native=globalThis.fetch;let paid=false;
+globalThis.fetch=async(url,options)=>{if(options.method==='POST'){assert.equal(options.body.get('line_items[0][price_data][unit_amount]'),'15900');return Response.json({id:'cs_test_fixture',url:'https://checkout.stripe.com/test-fixture'})}return Response.json({id:'cs_test_fixture',metadata:{workspace:a,invoice:'demo-invoice'},currency:'usd',amount_total:15900,livemode:false,status:'open',payment_status:paid?'paid':'unpaid',payment_intent:{last_payment_error:paid?null:{code:'card_declined'}}})};
+assert.equal((await call('customer','customer/pay',a,{pid:p.id,invoice:'demo-invoice'})).status,200);
+await call('office','checkout-status',a,{pid:p.id,invoice:'demo-invoice'});assert.match((await get()).data.invoices.at(-1).checkoutStatus,/failed/);
+paid=true;await call('customer','customer/reconcile',a,{pid:p.id,invoice:'demo-invoice'});assert.equal((await get()).data.invoices.at(-1).status,'Paid');globalThis.fetch=native;
+console.log('Passed overlap, customer reply, confirmation, zone photo, backup restoration, and simulated processor decline/reconciliation.');
+assert.equal((await call('customer','customer/read',a,{pid:p.id})).status,200);
+assert((await get()).data.properties[0].messages.some(m=>m.status==='Read by customer'));
+await call('owner','crew',a,{name:'Tess',role:'Technician',email:'field@example.org'});await call('field','join',a,{});
+const field=async(action,id,op,fields)=>call('field','visit',a,{id,op,action,fields,rev:(await get()).rev});
+await field('start','fixtureA','one');
+await field('draft','fixtureA','two',{note:'Locked west gate',zone:'West gate',photos:[{src:pngLikeTest,zone:'West gate'}]});
+await field('blocked','fixtureA','three',{reason:'Locked gate'});
+await field('blocked','fixtureA','three',{reason:'Locked gate'});
+v=await get();assert.equal(v.data.jobs.find(j=>j.id==='fixtureA').draft.photos[0].zone,'West gate');assert.equal(v.data.tasks.filter(t=>t.job==='fixtureA').length,1);
+v.data.jobs.push({id:'retry',pid:p.id,tech:'Tess',state:'Scheduled',price:4500,day:'2027-03-01',time:'09:00'});
+assert.equal(await write(v.data,v.rev),200);
+await field('start','retry','start-op');
+const fields={note:'Checked west gate',zone:'West gate',pest:'Ants',count:'1',callback:'Recheck gate',due:'2027-04-01',photos:[{src:pngLikeTest,zone:'West gate'}]};
+await field('complete','retry','close-op',fields);await field('complete','retry','close-op',fields);
+v=await get();assert.equal(v.data.invoices.filter(i=>i.job==='retry').length,1);assert.equal(v.data.tasks.filter(t=>t.job==='retry').length,1);assert.deepEqual(v.data.jobs.find(j=>j.id==='retry').photos,fields.photos);
+console.log('Passed duplicate reconnect replay, single invoice/follow-up, retained locked-gate evidence and portal read receipt.');
