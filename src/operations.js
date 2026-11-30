@@ -69,7 +69,7 @@ function dataDesk(){
  $('restore').onchange=e=>act(async()=>{const d=checkBackup(JSON.parse(await e.target.files[0].text()),wid);if(confirm('Replace operational data with '+d.properties.length+' properties and '+d.jobs.length+' visits? A backup of current records will download first.')){exportRecords();change(copy=>{for(const key of Object.keys(copy))delete copy[key];Object.assign(copy,d)})}})
 }
 document.addEventListener('click',e=>{const pid=e.target.closest('[data-conversation]')?.dataset.conversation;if(pid)conversation(pid)});
-async function launch(){const q=new URLSearchParams(location.search),pid=q.get('customer');if(pid){wid=q.get('workspace');try{const view=await api('customer/card?pid='+encodeURIComponent(pid));for(const i of view.invoices.filter(i=>i.checkoutStatus==='Awaiting payment'))await api('customer/reconcile','POST',{pid,invoice:i.id});await customerPage(pid)}catch(e){$('add').hidden=true;$('app').textContent=e.status===403?'Sign in with the email on this customer account.':e.message}}else await boot()}
+async function launch(){const q=new URLSearchParams(location.search),pid=q.get('customer');if(pid){wid=q.get('workspace');try{const view=await api('customer/card?pid='+encodeURIComponent(pid));for(const i of view.invoices.filter(i=>i.checkoutStatus==='Awaiting payment'))await api('customer/reconcile','POST',{pid,invoice:i.id});await customerPage(pid)}catch(e){$('add').hidden=true;$('app').textContent=e.status===403?'Sign in with the email on this customer account.':e.message}}else if(q.has('site')){try{await openDeepLink()}catch(e){$('msg').textContent=e.message}}else await boot()}
 launch();
 
 function handoffTray(){

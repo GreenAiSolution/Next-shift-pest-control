@@ -1,3 +1,4 @@
+import {slotIssue} from './planning.mjs';
 function seed(){
  const date=new Date(),day=offset=>new Date(+date+offset*86400000).toLocaleDateString('en-CA',{timeZone:'America/Phoenix'});
  const properties=[['Juniper House','125 Juniper Ln','Agritopia'],['Saguaro Court','84 Saguaro Ct','Agritopia'],['Copperleaf Villa','42 Copperleaf Dr','Power Ranch'],['Mesquite Terrace','18 Mesquite Way','Cooley Station'],['Ocotillo Place','92 Ocotillo St','Power Ranch']].map(([name,address,area],i)=>({id:'p'+i,name,address,area}));
@@ -27,14 +28,6 @@ export default {async fetch(req,env){
  let b={};if(post||req.method==='PUT'){try{b=await req.json()}catch{return json({},400)}}
  const str=(v,max=100)=>typeof v==='string'&&v.trim().length>0&&v.length<=max;
  if(path==='/api/companies'&&req.method==='GET'){
- // Import the original private pilot once for its verified site owner.
- if(email==='jadengreen808@gmail.com' && await sql("SELECT name FROM sqlite_master WHERE type='table' AND name='workspace'").first()){
-  const legacy='nestshift-original-pilot';
-  await db.batch([
-   sql("INSERT OR IGNORE INTO companies SELECT ?, 'NestShift Pilot', rev, records FROM workspace WHERE id=1",legacy),
-   sql("INSERT OR IGNORE INTO membership SELECT ?,?,?, 'Jaden Green','Owner','active' WHERE EXISTS(SELECT 1 FROM companies WHERE id=?)",legacy,email,uid,legacy)
-  ])
- }
  let {results}=await sql("SELECT c.id,c.name,m.role,m.status FROM membership m JOIN companies c ON c.id=m.company WHERE (m.uid=? AND m.status='active') OR (m.email=? AND m.status='invited') ORDER BY c.name",uid,email).all();return json({email,companies:results})}
  if(path==='/api/create'&&post){
  if(!str(b.company)||!str(b.name))return json({error:'Enter company and owner names.'},400);
@@ -47,6 +40,8 @@ export default {async fetch(req,env){
  if(m.role!=='Owner')return json({},403);
  if(b.remove){const x=await sql("UPDATE membership SET status='removed' WHERE company=? AND email=? AND role!='Owner' AND status!='removed'",wid,b.remove).run();return json({},x.meta.changes?200:404)}
  if(!str(b.name)||!str(b.email,254)||!/^\S+@\S+\.\S+$/.test(b.email)||!['Dispatcher','Technician'].includes(b.role))return json({error:'Check the name, email and role.'},400);
+ const recovered=await sql("UPDATE membership SET role=?,status='invited',uid=NULL WHERE company=? AND email=? AND name=? AND status='removed'",b.role,wid,b.email.trim().toLowerCase(),b.name.trim()).run();
+ if(recovered.meta.changes)return json({restored:true});
  const x=await sql("INSERT OR IGNORE INTO membership VALUES(?,?,NULL,?,?,'invited')",wid,b.email.trim().toLowerCase(),b.name.trim(),b.role).run();return json({error:x.meta.changes?null:'Name or email already registered in this company.'},x.meta.changes?200:409)}
  const company=await sql('SELECT * FROM companies WHERE id=?',wid).first();
  const records=JSON.parse(company.records);records.tasks??=[];records.invoices??=[];
@@ -56,13 +51,22 @@ export default {async fetch(req,env){
  let data=records;
  if(technician){
  const jobs=records.jobs.filter(j=>j.tech===m.name).map(({price,...j})=>j),ids=new Set(jobs.map(j=>j.pid));
- data={jobs,properties:records.properties.filter(p=>ids.has(p.id)).map(({id,name,area,address})=>({id,name,area,address})),tasks:[],invoices:[]}}
+ data={jobs,properties:records.properties.filter(p=>ids.has(p.id)).map(({id,name,area,address,access,pets,sensitive,windowStart,windowEnd,stations,planImage})=>({id,name,area,address,access,pets,sensitive,windowStart,windowEnd,stations,planImage})),tasks:[],invoices:[]}}
  await hydratePhotos(data,sql,wid);
  return json({rev:company.rev,data,company:m.companyName,role:m.role,name:m.name,crew:technician?[]:results.map(x=>m.role==='Owner'?x:{name:x.name,role:x.role,status:x.status})})}
  let updated;
  if(path==='/api/state'&&req.method==='PUT'){
  if(technician)return json({},403);
  updated=b.data;if(!Array.isArray(updated?.jobs)||!Array.isArray(updated?.properties))return json({},400)
+ }else if(path==='/api/inspection'&&post){
+ const j=records.jobs.find(x=>x.id===b.job),p=records.properties.find(x=>x.id===j?.pid),station=p?.stations?.find(s=>s.id===b.station);
+ if(!station||!['Scheduled','On site'].includes(j.state)||(technician&&j.tech!==m.name))return json({},403);
+ if(!Number.isInteger(b.count)||b.count<0||b.count>9999||!str(b.note,600)||!str(b.op,100))return json({error:'Inspection requires a count and note.'},400);
+ station.history??=[];if(station.history.some(h=>h.id===b.op))return json({duplicate:true});
+ const photo=cleanPhotos(b.photo?[b.photo]:[])[0];
+ station.history.push({id:b.op,at:new Date().toISOString(),job:j.id,by:m.name,count:b.count,note:b.note,photo:photo?.src||''});
+ if(b.returnAction)records.tasks.push({id:crypto.randomUUID(),job:j.id,pid:p.id,from:m.name,done:false,due:j.day,note:station.name+' · '+String(b.returnAction).slice(0,220)});
+ updated=records
  }else if(path==='/api/visit'&&post){
  const j=records.jobs.find(j=>j.id===b.id);
  if(!j||j.tech!==m.name||!technician)return json({},403);
@@ -81,7 +85,7 @@ export default {async fetch(req,env){
  const task=(note,due)=>records.tasks.push({id:crypto.randomUUID(),pid:p.id,job:j.id,note,due,done:false,from:m.name});
  if(f.callback.trim())task(f.callback.trim(),f.due);
  if(Number.isInteger(j.price))records.invoices.push({id:crypto.randomUUID(),pid:p.id,job:j.id,cents:j.price,day,status:'Open'});
- if(p.interval){let d=new Date(day+'T12:00:00Z');d.setUTCDate(d.getUTCDate()+Number(p.interval));task('Book recurring service',d.toISOString().slice(0,10))}
+ if(p.interval&&!j.planId){let d=new Date(day+'T12:00:00Z');d.setUTCDate(d.getUTCDate()+Number(p.interval));task('Book recurring service',d.toISOString().slice(0,10))}
  }}else return json({error:'Visit status changed. Reopen this stop.'},409);
  if(typeof b.op==='string')j.applied=[...(j.applied||[]).slice(-49),b.op];
  updated=records
@@ -89,10 +93,8 @@ export default {async fetch(req,env){
  if(b.rev!==company.rev)return json({},409);
  if(path==='/api/state'){
  const previous=new Map(records.jobs.map(j=>[j.id,j]));
- for(const j of updated.jobs){const old=previous.get(j.id);if(j.state!=='Scheduled'||(old&&['state','day','tech','time','duration'].every(k=>old[k]===j[k])))continue;
- const mins=t=>{const [h,m]=String(t).split(':').map(Number);return 60*h+m},start=mins(j.time),duration=Number(j.duration||30);
- if(!Number.isFinite(start)||!Number.isInteger(duration)||duration<5||duration>720)return json({error:'Invalid visit duration or time.'},400);
- if(updated.jobs.some(x=>x.id!==j.id&&!['Complete','No access','Cancelled'].includes(x.state)&&x.day===j.day&&x.tech===j.tech&&start<mins(x.time)+Number(x.duration||30)&&mins(x.time)<start+duration))return json({error:'Visit overlaps another stop.'},409)
+ for(const j of updated.jobs){const old=previous.get(j.id);if(j.state!=='Scheduled'||(old&&['state','day','tech','time','duration','buffer'].every(k=>old[k]===j[k])))continue;
+ const issue=slotIssue(j,updated.jobs,updated.properties.find(p=>p.id===j.pid));if(issue)return json({error:issue},409)
  }}
  await storePhotos(updated,sql,wid);
  const serialized=JSON.stringify(updated);if(new TextEncoder().encode(serialized).length>1850000)return json({},413);
@@ -140,7 +142,15 @@ async function customerOperations({req,env,path,sql,wid,email,b,member,post}){
  return json({},await persist()?200:409)
 }
 
-function photoGroups(records){return records.jobs.flatMap(j=>[j,j.draft].filter(r=>Array.isArray(r?.photos)))}
+function photoGroups(records){
+ const groups=records.jobs.flatMap(j=>[j,j.draft].filter(r=>Array.isArray(r?.photos)));
+ function imageField(object,key){if(!object[key])return;groups.push({
+ get photos(){const value=object[key];return [typeof value==='string'?{src:value,zone:key}:value]},
+ set photos(list){object[key]=list[0]?.src||list[0]||''}
+ })}
+ for(const p of records.properties){imageField(p,'planImage');for(const station of p.stations||[])for(const h of station.history||[])imageField(h,'photo')}
+ return groups
+}
 async function storePhotos(records,sql,wid){
  for(const record of photoGroups(records)){
  const photos=[];for(const p of record.photos.slice(0,3)){
