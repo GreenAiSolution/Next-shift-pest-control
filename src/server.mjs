@@ -1,3 +1,4 @@
+import {treatmentError,customerReport} from './treatment.mjs';
 import {slotIssue} from './planning.mjs';
 function seed(){
  const date=new Date(),day=offset=>new Date(+date+offset*86400000).toLocaleDateString('en-CA',{timeZone:'America/Phoenix'});
@@ -51,13 +52,13 @@ export default {async fetch(req,env){
  let data=records;
  if(technician){
  const jobs=records.jobs.filter(j=>j.tech===m.name).map(({price,...j})=>j),ids=new Set(jobs.map(j=>j.pid));
- data={jobs,properties:records.properties.filter(p=>ids.has(p.id)).map(({id,name,area,address,access,pets,sensitive,windowStart,windowEnd,stations,planImage})=>({id,name,area,address,access,pets,sensitive,windowStart,windowEnd,stations,planImage})),tasks:[],invoices:[]}}
+ data={treatment:{catalog:records.treatment?.catalog||[],rules:records.treatment?.rules||{},credentials:{[m.name]:records.treatment?.credentials?.[m.name]||''}},jobs,properties:records.properties.filter(p=>ids.has(p.id)).map(({id,name,area,address,access,pets,sensitive,windowStart,windowEnd,stations,planImage})=>({id,name,area,address,access,pets,sensitive,windowStart,windowEnd,stations,planImage})),tasks:[],invoices:[]}}
  await hydratePhotos(data,sql,wid);
  return json({rev:company.rev,data,company:m.companyName,role:m.role,name:m.name,crew:technician?[]:results.map(x=>m.role==='Owner'?x:{name:x.name,role:x.role,status:x.status})})}
  let updated;
  if(path==='/api/state'&&req.method==='PUT'){
  if(technician)return json({},403);
- updated=b.data;if(!Array.isArray(updated?.jobs)||!Array.isArray(updated?.properties))return json({},400)
+ updated=b.data;if(m.role!=='Owner'&&JSON.stringify(updated?.treatment||{})!==JSON.stringify(records.treatment||{}))return json({},403);if(!Array.isArray(updated?.jobs)||!Array.isArray(updated?.properties))return json({},400)
  }else if(path==='/api/inspection'&&post){
  const j=records.jobs.find(x=>x.id===b.job),p=records.properties.find(x=>x.id===j?.pid),station=p?.stations?.find(s=>s.id===b.station);
  if(!station||!['Scheduled','On site'].includes(j.state)||(technician&&j.tech!==m.name))return json({},403);
@@ -75,8 +76,10 @@ export default {async fetch(req,env){
  else if(b.action==='start'&&j.state==='Scheduled'){j.state='On site';j.started=Date.now()}
  else if(j.state==='On site'&&['draft','complete'].includes(b.action)){
  const f={};for(const k of ['zone','pest','count','condition','equipment','note','ack','callback','due'])f[k]=String(b.fields?.[k]??'').slice(0,1000);
- f.materials=(Array.isArray(b.fields?.materials)?b.fields.materials:[]).slice(0,100).map(row=>Object.fromEntries(['product','amount','unit','location'].map(k=>[k,String(row?.[k]??'').slice(0,100)])));
- f.photos=cleanPhotos(b.fields?.photos);
+ f.materials=(Array.isArray(b.fields?.materials)?b.fields.materials:[]).slice(0,100).map(row=>Object.fromEntries(['product','amount','unit','location','registration','method'].map(k=>[k,String(row?.[k]??'').slice(0,100)])));
+ f.photos=cleanPhotos(b.fields?.photos);f.summary=String(b.fields?.summary||'').slice(0,1000);f.customerNext=String(b.fields?.customerNext||'').slice(0,600);
+ f.credential=String(records.treatment?.credentials?.[m.name]||'');f.signoff=b.fields?.signoff?.accepted&&str(b.fields.signoff.name,100)?{name:b.fields.signoff.name.trim(),accepted:true,at:new Date().toISOString()}:null;
+ if(b.action==='complete'){const error=treatmentError(f,records.treatment);if(error)return json({error},422)}
  if(b.action==='draft')j.draft=f;
  else{
  if(!f.note.trim()||!f.zone||!f.pest||!/^\d{1,4}$/.test(f.count)||(f.callback&&!/^\d{4}-\d\d-\d\d$/.test(f.due)))return json({error:'Review the inspection and due date.'},400);
@@ -92,6 +95,7 @@ export default {async fetch(req,env){
  }else return json({},404);
  if(b.rev!==company.rev)return json({},409);
  if(path==='/api/state'){
+ for(const j of updated.jobs){if(j.state==='Complete'&&records.jobs.find(x=>x.id===j.id)?.state!=='Complete'){j.credential=String(records.treatment?.credentials?.[j.tech]||'');const error=treatmentError(j,records.treatment);if(error)return json({error},422)}}
  const previous=new Map(records.jobs.map(j=>[j.id,j]));
  for(const j of updated.jobs){const old=previous.get(j.id);if(j.state!=='Scheduled'||(old&&['state','day','tech','time','duration','buffer'].every(k=>old[k]===j[k])))continue;
  const issue=slotIssue(j,updated.jobs,updated.properties.find(p=>p.id===j.pid));if(issue)return json({error:issue},409)
@@ -102,13 +106,17 @@ export default {async fetch(req,env){
  return json({},result.meta.changes?200:409)
 }}
 
-function cleanPhotos(list){return (Array.isArray(list)?list:[]).slice(0,3).filter(p=>typeof p?.src==='string'&&p.src.length<=65000&&/^data:image\/jpeg;base64,[a-zA-Z0-9+/=]+$/.test(p.src)).map(p=>({src:p.src,zone:String(p.zone||'').slice(0,100)}))}
+function cleanPhotos(list){return (Array.isArray(list)?list:[]).slice(0,3).filter(p=>typeof p?.src==='string'&&p.src.length<=65000&&/^data:image\/jpeg;base64,[a-zA-Z0-9+/=]+$/.test(p.src)).map(p=>({src:p.src,zone:String(p.zone||'').slice(0,100),...(p.stage?{stage:['Before','After'].includes(p.stage)?p.stage:'Observation'}:{}),...(p.share===true?{share:true}:{})}))}
 async function customerOperations({req,env,path,sql,wid,email,b,member,post}){
  const company=await sql('SELECT * FROM companies WHERE id=?',wid).first();if(!company)return json({},404);
  const records=JSON.parse(company.records),params=new URL(req.url).searchParams;
  const p=records.properties.find(x=>x.id===(b.pid||params.get('pid')));if(!p)return json({},404);
  const portal=path.startsWith('/api/customer/'),m=portal?null:await member();
  if(portal?(!p.email||email!==p.email.trim().toLowerCase()):(!m||m.role==='Technician'))return json({},403);
+ if(path==='/api/customer/report'&&!post){
+ const job=records.jobs.find(j=>j.id===params.get('job')&&j.pid===p.id&&j.state==='Complete');if(!job)return json({},404);
+ await hydratePhotos({jobs:[job],properties:[]},sql,wid);return json({report:customerReport(job,p)})
+ }
  const thread=p.messages||=[],visits=records.jobs.filter(j=>j.pid===p.id),invoices=(records.invoices||[]).filter(i=>i.pid===p.id);
  const key=env.STRIPE_TEST_SECRET,enabled=key?.startsWith('sk_test_')&&env.STRIPE_WORKSPACE_ID===wid;
  const persist=async()=>{const x=await sql('UPDATE companies SET rev=rev+1,records=? WHERE id=? AND rev=?',JSON.stringify(records),wid,company.rev).run();return !!x.meta.changes};
@@ -154,15 +162,15 @@ function photoGroups(records){
 async function storePhotos(records,sql,wid){
  for(const record of photoGroups(records)){
  const photos=[];for(const p of record.photos.slice(0,3)){
- if(!p.src&&/^[a-f0-9]{64}$/.test(p.hash)){photos.push({hash:p.hash,zone:String(p.zone).slice(0,100)});continue}
+ if(!p.src&&/^[a-f0-9]{64}$/.test(p.hash)){photos.push({...p,hash:p.hash,zone:String(p.zone).slice(0,100)});continue}
  const [photo]=cleanPhotos([p]);if(!photo)continue;
  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(photo.src));
  const hash=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
- await sql('INSERT OR IGNORE INTO field_photos VALUES(?,?,?)',wid,hash,photo.src).run();photos.push({hash,zone:photo.zone})
+ await sql('INSERT OR IGNORE INTO field_photos VALUES(?,?,?)',wid,hash,photo.src).run();const {src,...metadata}=photo;photos.push({hash,...metadata})
  }record.photos=photos}
 }
 async function hydratePhotos(records,sql,wid){
  const groups=photoGroups(records),hashes=[...new Set(groups.flatMap(g=>g.photos.map(p=>p.hash)).filter(Boolean))],byHash=new Map();
  for(let n=0;n<hashes.length;n+=60){const batch=hashes.slice(n,n+60);const {results}=await sql('SELECT hash,photo FROM field_photos WHERE company=? AND hash IN ('+batch.map(()=>'?').join(',')+')',wid,...batch).all();for(const r of results)byHash.set(r.hash,r.photo)}
- for(const r of groups)r.photos=r.photos.map(p=>p.hash?{zone:p.zone,src:byHash.get(p.hash)}:p).filter(p=>p.src)
+ for(const r of groups)r.photos=r.photos.map(p=>p.hash?Object.fromEntries(Object.entries({...p,src:byHash.get(p.hash)}).filter(([k])=>k!=='hash')):p).filter(p=>p.src)
 }

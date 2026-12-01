@@ -90,3 +90,13 @@ await call('owner','crew',a,{remove:'field@example.org'});assert.equal((await ca
 assert.equal((await call('owner','crew',a,{name:'Tess',email:'field@example.org',role:'Technician'})).status,200);
 assert.equal((await call('field','state',a)).status,403);await call('field','join',a,{});assert.equal((await call('field','state',a)).status,200);
 console.log('Passed re-invitation, restricted location projection, station handoff and duplicate scan, seasonal/month-end cadence, travel buffers and promised windows.');
+v=await get();v.data.treatment={catalog:[{id:'pA',product:'Monitoring card',unit:'each',registration:'Internal 27'}],credentials:{Tess:'Field credential 42'},rules:{photo:true,method:true,sign:true,credential:true}};
+v.data.jobs.push({id:'treatmentJob',pid:p.id,tech:'Tess',day:'2027-07-01',time:'08:00',state:'Scheduled'});assert.equal(await write(v.data,v.rev),200);
+await field('start','treatmentJob','report-start');
+assert.equal((await field('complete','treatmentJob','missing-fields',fields)).status,422);
+const full={...fields,summary:'Exterior stations inspected.',customerNext:'Check the west gate next visit.',signoff:{name:'Pat Example',accepted:true},materials:[{product:'Monitoring card',registration:'Internal 27',unit:'each',location:'West gate',amount:'1',method:'Device placement'}],photos:[{src:pngLikeTest,zone:'West gate',stage:'After',share:true},{src:pngLikeTest,zone:'Private interior',stage:'Before'}]};
+assert.equal((await field('complete','treatmentJob','full-report',full)).status,200);
+const reportURL='customer/report?pid='+p.id+'&job=treatmentJob';
+let report=(await (await call('customer',reportURL,a)).json()).report;assert.equal(report.credential,'Field credential 42');assert.equal(report.photos.length,1);assert.equal(report.photos[0].stage,'After');assert.equal(report.materials[0].method,'Device placement');assert.equal(report.signoff.name,'Pat Example');assert.equal(report.findings,full.summary);
+assert.equal((await call('other',reportURL,a)).status,403);
+console.log('Passed closeout requirements, private evidence filtering, catalog field retention, credential snapshot and signed customer report.');

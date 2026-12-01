@@ -5,16 +5,22 @@ let syncing=false;
 async function pending(){return await localRecord('queue:'+scope())||[]}
 function syncLabel(text){$('syncState').textContent=text}
 async function saveField(id,action,fields){if(busy||syncing)return;busy=true;
- try{const q=await pending();q.push({id,action,fields,op:crypto.randomUUID()});await localRecord('queue:'+scope(),q);
- const j=data.jobs.find(x=>x.id===id);if(action==='start'){j.state='On site';j.started=Date.now()}else if(action==='draft')j.draft=fields;else if(action==='blocked'){j.state='No access';j.blockReason=fields.reason}else Object.assign(j,fields,{state:'Complete'});
+ try{const q=await pending();q.push({id,action,fields,op:crypto.randomUUID(),savedAt:Date.now()});await localRecord('queue:'+scope(),q);
+ const j=data.jobs.find(x=>x.id===id);if(action==='start'){j.state='On site';j.started=Date.now()}else if(action==='inspection'){const station=data.properties.find(p=>p.id===j.pid)?.stations?.find(s=>s.id===fields.station);if(station)(station.history??=[]).push({id:q.at(-1).op,at:new Date().toISOString(),job:id,by:session.name,count:fields.count,note:fields.note,photo:fields.photo?.src||''})}else if(action==='draft')j.draft=fields;else if(action==='blocked'){j.state='No access';j.blockReason=fields.reason}else Object.assign(j,fields,{state:'Complete'});
  await remember();if(action==='complete'||action==='blocked')localStorage.removeItem('draft:'+scope()+':'+id);dlg.close();render();syncLabel(q.length+' queued on device')
  }catch(e){alert('Device could not save this visit: '+e.message);return}finally{busy=false}await flushField()
 }
 async function remember(){if(!isField())return;const k=scope();await localRecord('session:'+k,{...session,data,rev,email:companies.email,wid,savedAt:Date.now()});localStorage.setItem('field-last',k)}
 async function recover(){const k=localStorage.getItem('field-last');if(!k||navigator.onLine||k.split('|')[0]!==localStorage.getItem('nestshift-company'))return false;const v=await localRecord('session:'+k);if(!v||Date.now()-v.savedAt>86400000)return false;wid=v.wid;companies={email:v.email};session=v;data=v.data;rev=v.rev;crew.splice(0,crew.length,v.name);tech=v.name;tab='My route';$('add').hidden=true;$('workspaceBtn').textContent=v.company;render();syncLabel('Offline · '+(await pending()).length+' queued');return true}
 async function flushField(){if(!isField()||syncing||busy||!navigator.onLine)return;syncing=true;try{
- let q=await pending();while(q.length){const cmd=q[0],latest=await api('state');await api('visit','POST',{...cmd,rev:latest.rev});q.shift();await localRecord('queue:'+scope(),q)}
- await load();syncLabel('Synced')
+ const q=await pending(),blocked=new Set();let errors=0;
+ for(const cmd of [...q]){
+ if(blocked.has(cmd.id))continue;
+ try{const latest=await api('state');if(cmd.action==='inspection')await api('inspection','POST',{...cmd.fields,job:cmd.id,op:cmd.op,rev:latest.rev});else await api('visit','POST',{...cmd,rev:latest.rev});q.splice(q.findIndex(x=>x.op===cmd.op),1)}
+ catch(e){cmd.error=e.message;errors++;blocked.add(cmd.id);await localRecord('queue:'+scope(),q);if(!e.status||e.status===401)break;continue}
+ await localRecord('queue:'+scope(),q)
+ }
+ if(!q.length){await load();syncLabel('Synced')}else syncLabel(q.length+' saved on device · open Field recovery')
  }catch(e){syncLabel('Saved locally · '+(e.status?e.message:'waiting for connection'))}finally{syncing=false}}
 async function picture(file,zone){let bmp=await createImageBitmap(file),scale=Math.min(1,800/Math.max(bmp.width,bmp.height)),c=document.createElement('canvas');c.width=Math.max(1,Math.round(bmp.width*scale));c.height=Math.max(1,Math.round(bmp.height*scale));c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);bmp.close();for(let q of [.72,.5,.3,.14]){const src=c.toDataURL('image/jpeg',q);if(src.length<65000)return {src,zone}}throw Error('Image is too detailed. Choose a closer crop.')}
 function photoStrip(list){return (list||[]).filter(p=>/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p.src)).map(p=>'<figure style="margin:8px 0"><img style="width:100%;max-width:340px;border-radius:8px" src="'+p.src+'" alt="Inspection evidence"><figcaption>'+esc(p.zone)+'</figcaption></figure>').join('')}
@@ -41,6 +47,7 @@ async function customerPage(pid){
  $('workspaceBtn').hidden=true;$('add').hidden=true;$('title').textContent='Your visit card';let v=await api('customer/card?pid='+encodeURIComponent(pid));
  if(v.messages.some(m=>m.status==='Available in portal')){await api('customer/read','POST',{pid});v=await api('customer/card?pid='+encodeURIComponent(pid))}
  $('app').innerHTML='<section class="field-brief"><article><div class="brief-date">'+esc(v.company)+'</div><h2>'+esc(v.name)+'</h2></article><aside><h3>Appointments</h3>'+v.visits.filter(j=>j.state==='Scheduled').map(j=>'<div class="row">'+when(j)+(j.confirmed?' · Confirmed':'<button data-confirm="'+esc(j.id)+'">Confirm visit</button>')+'</div>').join('')+'</aside></section><div class="cols"><section class="card"><h2>Messages</h2>'+threadView(v)+'<form id="customerReply"><label>Your reply<textarea name="text" required maxlength="1500"></textarea></label><button>Reply to dispatch</button></form></section><section class="card"><h2>Invoices</h2>'+v.invoices.map(i=>'<div class="row"><div class="item"><b>'+money(i.cents)+'</b><span>'+esc(i.checkoutStatus||i.status)+'</span></div>'+(i.status==='Paid'?'':'<button data-pay="'+esc(i.id)+'" '+(!v.paymentsEnabled?'disabled':'')+'>Test checkout</button>')+'</div>').join('')+(!v.paymentsEnabled?'<p>Online payment is unavailable.</p>':'')+'</section></div>';
+ const completed=v.visits.filter(j=>j.state==='Complete');if(completed.length){$('app').insertAdjacentHTML('beforeend','<section class="card"><h2>Service reports</h2>'+completed.map(j=>'<div class="row"><span>'+when(j)+'</span>'+button('Read report','read-report',j.id)+'</div>').join('')+'</section>');$('app').querySelectorAll('[data-read-report]').forEach(el=>el.onclick=()=>act(async()=>{const result=await api('customer/report?pid='+encodeURIComponent(pid)+'&job='+encodeURIComponent(el.dataset.readReport));modal('Customer service report',reportMarkup(result.report))}))}
  $('customerReply').onsubmit=e=>{e.preventDefault();act(async()=>{await api('customer/message','POST',{pid,text:e.target.elements.text.value});await customerPage(pid)})};
  $('app').querySelectorAll('[data-confirm]').forEach(el=>el.onclick=()=>act(async()=>{await api('customer/confirm','POST',{pid,job:el.dataset.confirm});await customerPage(pid)}));
  $('app').querySelectorAll('[data-pay]').forEach(el=>el.onclick=()=>act(async()=>{const r=await api('customer/pay','POST',{pid,invoice:el.dataset.pay});if(r.url)location.assign(r.url);else await customerPage(pid)}));

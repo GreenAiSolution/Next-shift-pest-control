@@ -133,3 +133,5 @@
 @media print {
   .crew-lane, .account-tile, .station-map { break-inside: avoid; }
 }
+
+.evidence{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}.evidence figure{margin:0}.evidence figcaption{font-size:14px;color:#31563a}.service-sheet h2{font-family:Georgia,serif;margin:12px 0}.service-sheet h3{margin-top:16px}

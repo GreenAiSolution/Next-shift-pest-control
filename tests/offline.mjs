@@ -23,3 +23,6 @@ const csvFns=source.slice(source.indexOf('function parseCSV'),source.indexOf('fu
 const check=vm.createContext({assert});vm.runInContext(csvFns,check);
 vm.runInContext(`const parsed=parseCSV('name,address,contact\\n"Juniper, LLC",10 Ash Ave,Jules\\nNew House,11 Ash Ave,Kai');assert.equal(parsed[0].name,'Juniper, LLC');const plan=importPlan([{address:'10 ASH AVE'}],parsed);assert.equal(plan[0].duplicate,true);assert.equal(plan[1].duplicate,false);assert.throws(()=>checkBackup({workspace:'other',version:1,data:{}},'pilot'));`,check);
 console.log('Passed CSV quoted field, duplicate review and workspace backup guard.');
+ctx=device(false);await vm.runInContext("data.jobs.push({id:'other',state:'On site'});saveField('j','draft',{note:'retained field note'})",ctx);await vm.runInContext("saveField('other','draft',{note:'second stop'})",ctx);
+const send=ctx.api;ctx.api=async(p,m,b)=>{if(p==='visit'&&b.id==='j')throw Object.assign(Error('Reassigned'),{status:403});return send(p,m,b)};ctx.navigator.onLine=true;
+await vm.runInContext('flushField()',ctx);const remaining=await vm.runInContext('pending()',ctx);assert.equal(remaining.length,1);assert.equal(remaining[0].error,'Reassigned');assert.equal(remaining[0].fields.note,'retained field note');console.log('Passed recovery queue isolation: reassigned stop preserved; unrelated stop synced.');
